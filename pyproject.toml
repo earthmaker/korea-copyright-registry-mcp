@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "korea-copyright-registry-mcp"
+version = "0.1.0"
+description = "MCP server for the Korea Copyright Commission registration records: search 1.18 million registered works by title, author, rights holder or work class"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "earthmaker" }]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "korea", "copyright", "registration", "intellectual-property", "model-context-protocol"]
+classifiers = [
+  "Intended Audience :: Legal Industry",
+  "Natural Language :: Korean",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "mcp>=1.25,<2",
+  "requests>=2.28",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+korea-copyright-registry-mcp = "korea_copyright_registry_mcp.server:main"
+
+[project.urls]
+Repository = "https://github.com/earthmaker/korea-copyright-registry-mcp"
+
+[tool.pytest.ini_options]
+markers = [
+  "live: calls the real data.go.kr service (network and DATA_GO_KR_KEY needed)",
+]
+addopts = "-m 'not live'"
