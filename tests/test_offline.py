@@ -108,7 +108,7 @@ def test_network_error_never_shows_key(monkeypatch):
     with pytest.raises(S.NoVerdict) as ei:
         S.registration_detail("C-2018-022671")
     assert "SECRET" not in str(ei.value) and "No verdict" in str(ei.value)
-    assert ei.value.__cause__ is None and ei.value.__suppress_context__
+    assert ei.value.__cause__ is None and ei.value.__context__ is None
 
 
 def test_no_key_is_no_verdict_and_status_says_so(monkeypatch):
@@ -167,3 +167,77 @@ def test_line_breaks_in_values_are_flattened(monkeypatch):
     fake(monkeypatch, ok([r]))
     out = S.registration_detail("C-2099-000001")
     assert "reason: 저작자 : 김소월, 창작 : 2018.08.24" in out
+
+
+# ---- failure modes added after external review ----------------------------------------
+@pytest.mark.parametrize("body", [
+    {"data": None, "matchCount": 0}, {"data": "", "matchCount": 0}, {"data": {}, "matchCount": 0},
+    {"data": 0, "matchCount": 0}, {"data": False, "matchCount": 0},
+    {"code": -1, "msg": "error", "data": []}, {"code": -4, "msg": "x", "data": [], "matchCount": 0},
+    {"data": []}, {"data": [], "matchCount": None}, {"data": [], "matchCount": -1},
+    {"data": ["error"], "matchCount": 0}, {"data": [None, {"REG_ID": "x"}], "matchCount": 2},
+])
+def test_malformed_200_is_no_verdict_not_zero(monkeypatch, body):
+    fake(monkeypatch, Resp(body))
+    with pytest.raises(S.NoVerdict):
+        S.search_registrations(title="x")
+
+
+def test_counted_but_empty_page_is_no_verdict(monkeypatch):
+    fake(monkeypatch, ok([], match=10))
+    with pytest.raises(S.NoVerdict, match="returned no rows for page 1"):
+        S.search_registrations(title="x")
+    fake(monkeypatch, ok([], match=1))
+    with pytest.raises(S.NoVerdict):
+        S.registration_detail("C-2018-022671")
+
+
+@pytest.mark.parametrize("leak", ["SECRETKEY123%2b%2f%3d", "SECRETKEY123%2B/%3D", "secretkey123+/=".upper(),
+                                  "infuser SECRETKEY123+/="])
+def test_key_forms_are_redacted(leak):
+    assert "SECRET" not in S._redact(f"error: {leak} end")
+
+
+def test_cut_happens_after_redaction(monkeypatch):
+    fake(monkeypatch, Resp(None, 500, "x" * 190 + "SECRETKEY123+/=" + "y" * 50))
+    with pytest.raises(S.NoVerdict) as ei:
+        S.search_registrations(title="x")
+    assert "SECRET" not in str(ei.value)
+
+
+@pytest.mark.parametrize("bad", ["여기에_인증키", "abc def", "%20", "KEY%0A\x01"])
+def test_unusable_key_is_no_verdict_without_request(monkeypatch, bad):
+    monkeypatch.setenv("DATA_GO_KR_KEY", bad)
+    calls = fake(monkeypatch, ok([rec(1)]))
+    if bad == "%20":
+        with pytest.raises(S.NoVerdict, match="not set"):
+            S.search_registrations(title="x")
+    else:
+        with pytest.raises(S.NoVerdict, match="spaces, control characters or non-ASCII|not set"):
+            S.search_registrations(title="x")
+    assert not calls
+    assert "ERROR" in S.source_status() or "not set" in S.source_status()
+
+
+def test_prefix_and_source_line_survive_a_short_key(monkeypatch):
+    monkeypatch.setenv("DATA_GO_KR_KEY", "No")
+    fake(monkeypatch, Resp({"code": -4, "msg": "bad No"}, 401))
+    with pytest.raises(S.NoVerdict) as ei:
+        S.search_registrations(title="x")
+    assert str(ei.value).startswith("No verdict:")
+    monkeypatch.setenv("DATA_GO_KR_KEY", "15106731")
+    fake(monkeypatch, ok([rec(1)]))
+    assert S.SOURCE_LINE in S.source_status()
+
+
+def test_detail_never_offers_a_page_argument(monkeypatch):
+    fake(monkeypatch, ok([rec(i) for i in range(1, 6)], match=7))
+    out = S.registration_detail("C-2099-000001")
+    assert "page=" not in out
+
+
+@pytest.mark.parametrize("v", ["null", "true", '["a", "b"]', '{"a": 1}'])
+def test_raw_query_rejects_non_scalar_values(monkeypatch, v):
+    calls = fake(monkeypatch, ok([rec(1)]))
+    out = S.raw_query(conditions_json='{"cond[CONT_TITLE::EQ]": %s}' % v)
+    assert "strings or numbers" in out and not calls

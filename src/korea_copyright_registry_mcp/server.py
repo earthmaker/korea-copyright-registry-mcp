@@ -65,26 +65,53 @@ def _key() -> str:
     where nothing decodes it, so it is decoded first; the plain one passes through unchanged."""
     from urllib.parse import unquote
     k = (os.environ.get("DATA_GO_KR_KEY") or "").strip()
-    return unquote(k) if "%" in k else k
+    return (unquote(k) if "%" in k else k).strip()
+
+
+def _lower_escapes(s: str) -> str:
+    return re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), s)
 
 
 def _redact(text: str) -> str:
-    """The key travels in a header, but an echoed request or error must never show it."""
-    from urllib.parse import quote, unquote
+    """The key travels in a header, but an echoed request or error must never show it.
+    Applied to dynamic text only (server answers, exception messages), never to our own wording."""
+    from urllib.parse import quote
     raw = (os.environ.get("DATA_GO_KR_KEY") or "").strip()
-    forms = set()
+    forms: set[str] = set()
     for v in {raw, _key()}:
-        if v:
-            forms |= {v, quote(v, safe=""), quote(v, safe="").lower()}
-    for f in sorted(forms, key=len, reverse=True):
+        if not v:
+            continue
+        forms.add(v)
+        for q in (quote(v, safe=""), quote(v, safe="/"), quote(quote(v, safe=""), safe="")):
+            forms |= {q, _lower_escapes(q)}
+    text = str(text)
+    for f in sorted(forms, key=len, reverse=True):  # longest first: a short form never splits a long one
         text = text.replace(f, "***")
-    text = re.sub(r"(Infuser\s+)\S+", r"\1***", text)
+    text = re.sub(r"(Infuser\s+)\S+", r"\1***", text, flags=re.IGNORECASE)
     return re.sub(r"(serviceKey=)[^&\s'\"]+", r"\1***", text, flags=re.IGNORECASE)
 
 
+def _clip(text: str, n: int) -> str:
+    """Redact first, then cut: cutting first can leave half a key that no longer matches."""
+    return _redact(text)[:n]
+
+
+NO_VERDICT_PREFIX = ("No verdict: could not query the Korea Copyright Commission registry "
+                     "(this is not an absence): ")
+
+
 def _no_verdict(err: str) -> NoVerdict:
-    return NoVerdict(_redact("No verdict: could not query the Korea Copyright Commission registry "
-                             f"(this is not an absence): {err}"))
+    return NoVerdict(NO_VERDICT_PREFIX + _redact(err))
+
+
+def _key_problem(key: str) -> str:
+    if not key:
+        return ("DATA_GO_KR_KEY is not set. Get a free key on data.go.kr and request "
+                "dataset 15106731 (approved automatically).")
+    if not key.isascii() or any(c.isspace() or ord(c) < 32 for c in key):
+        return ("DATA_GO_KR_KEY contains spaces, control characters or non-ASCII characters; "
+                "paste the key exactly as data.go.kr shows it.")
+    return ""
 
 
 def _call(operation: str, params: dict) -> tuple[list[dict], dict]:
@@ -92,36 +119,51 @@ def _call(operation: str, params: dict) -> tuple[list[dict], dict]:
 
     odcloud answers an unknown condition field or operator with HTTP 200 and {"code":0,"msg":"정상"}
     and no "data" key at all. Read as "no results" it would be indistinguishable from a real zero,
-    so a response without "data" is an error. A real zero always carries data: [] and matchCount."""
+    so only a list in "data" together with a non-negative matchCount is accepted as an answer."""
     key = _key()
-    if not key:
-        raise _no_verdict("DATA_GO_KR_KEY is not set. Get a free key on data.go.kr and request "
-                          "dataset 15106731 (approved automatically).")
+    problem = _key_problem(key)
+    if problem:
+        raise _no_verdict(problem)
     p = {**params, "returnType": "JSON"}
     headers = {"User-Agent": USER_AGENT, "Authorization": "Infuser " + key}
+    failure = ""
     try:
         r = requests.get(f"{BASE}/{operation}", params=p, headers=headers, timeout=60)
     except requests.RequestException as e:
-        raise _no_verdict(f"{type(e).__name__}: {e}") from None
+        failure = f"{type(e).__name__}: {e}"
+    if failure:  # raised outside the except block, so the original exception (and its request
+        raise _no_verdict(failure)  # headers, key included) is not attached as __context__
     try:
         j = r.json()
+        bad_json = False
     except ValueError:
-        raise _no_verdict(f"HTTP {r.status_code}, not JSON: {r.text[:200]}") from None
+        bad_json = True
+    if bad_json:
+        raise _no_verdict(f"HTTP {r.status_code}, not JSON: {_clip(r.text, 200)}")
+    code = j.get("code") if isinstance(j, dict) else None
     if r.status_code != 200 or not isinstance(j, dict):
         msg = j.get("msg") if isinstance(j, dict) else ""
-        code = j.get("code") if isinstance(j, dict) else ""
         hint = (" The key is wrong, or dataset 15106731 is not approved for it."
                 if r.status_code in (401, 403) else "")
         raise _no_verdict(f"HTTP {r.status_code} code={code} {msg}.{hint}")
     if "data" not in j:
         raise _no_verdict("the answer has no 'data' field "
-                          f"({json.dumps(j, ensure_ascii=False)[:160]}). A condition field or operator "
-                          "was probably not recognised (odcloud still answers HTTP 200).")
-    rows = j.get("data") or []
+                          f"({_clip(json.dumps(j, ensure_ascii=False), 160)}). A condition field or "
+                          "operator was probably not recognised (odcloud still answers HTTP 200).")
+    if code not in (None, 0, "0"):
+        raise _no_verdict(f"the service reported code={code} {j.get('msg', '')}")
+    rows = j["data"]
     if not isinstance(rows, list):
         raise _no_verdict("'data' is not a list; the format may have changed")
-    meta = {k: j.get(k) for k in ("totalCount", "matchCount", "currentCount", "page", "perPage")}
-    return [x for x in rows if isinstance(x, dict)], meta
+    if any(not isinstance(x, dict) for x in rows):
+        raise _no_verdict("entries in 'data' are not records; the format may have changed")
+    match = _int(j.get("matchCount"))
+    if match is None or match < 0:
+        raise _no_verdict(f"matchCount is missing or invalid ({j.get('matchCount')!r}); "
+                          "the result cannot be told apart from an error")
+    meta = {k: j.get(k) for k in ("totalCount", "currentCount", "page", "perPage")}
+    meta["matchCount"] = match
+    return rows, meta
 
 
 def literal_like(value: str) -> str:
@@ -142,7 +184,8 @@ def _one_line(v) -> str:
     return re.sub(r"\s+", " ", str(v if v is not None else "")).strip()
 
 
-def _fmt(rows: list[dict], meta: dict, page: int, per_page: int, detail: bool) -> str:
+def _fmt(rows: list[dict], meta: dict, page: int, per_page: int, detail: bool,
+         paginated: bool = True) -> str:
     match = _int(meta.get("matchCount"))
     first = (page - 1) * per_page + 1
     if rows:
@@ -152,7 +195,8 @@ def _fmt(rows: list[dict], meta: dict, page: int, per_page: int, detail: bool) -
         head = f"{match if match is not None else '?'} matching registration(s)."
     lines = [head]
     if match is not None and rows and first + len(rows) - 1 < match:
-        lines.append(f"More remain: call again with page={page + 1}.")
+        lines.append(f"More remain: call again with page={page + 1}." if paginated else
+                     f"{match - len(rows)} more not shown; use raw_query with this id to page through them.")
     for i, d in enumerate(rows, first):
         line = (f"{i}. {_one_line(d.get('REG_ID'))} | {_one_line(d.get('CONT_TITLE'))} | "
                 f"author: {_one_line(d.get('AUTHOR_NAME'))} | registered {_one_line(d.get('REG_DATE'))}")
@@ -166,13 +210,16 @@ def _fmt(rows: list[dict], meta: dict, page: int, per_page: int, detail: bool) -
 
 
 def _empty(meta: dict, page: int, per_page: int) -> str:
-    match = _int(meta.get("matchCount"))
-    if match:
-        last = -(-match // per_page)
+    match = meta["matchCount"]
+    if match == 0:
+        return ("No matching registration. This is not evidence that the work is unprotected: in Korea "
+                "copyright arises on creation, and registration is optional.\n" + SOURCE_LINE)
+    last = -(-match // per_page)
+    if page > last:
         return (f"{match} matching registration(s), but page {page} is past the last page ({last}). "
                 f"Ask for page {last} or lower.\n{SOURCE_LINE}")
-    return ("No matching registration. This is not evidence that the work is unprotected: in Korea "
-            "copyright arises on creation, and registration is optional.\n" + SOURCE_LINE)
+    raise _no_verdict(f"the service counted {match} matches but returned no rows for page {page} "
+                      f"of {last}")
 
 
 def _paging(limit: int, page: int) -> Optional[str]:
@@ -233,11 +280,13 @@ def registration_detail(registration_id: str) -> str:
     rid = (registration_id or "").strip()
     if not _REG_ID_RE.fullmatch(rid):
         return "registration_id must look like C-2018-022671 (letters, digits and hyphens)."
-    rows, meta = _call(OP_DETAIL, {"cond[REG_ID::EQ]": rid, "page": 1, "perPage": 5})
+    rows, meta = _call(OP_DETAIL, {"cond[REG_ID::EQ]": rid, "page": 1, "perPage": MAX_PER_PAGE})
     if not rows:
+        if meta["matchCount"] != 0:
+            raise _no_verdict(f"the service counted {meta['matchCount']} matches for {rid} but returned no rows")
         return (f"No registration with id {rid}. Check the id; ids are exact (an id from another "
                 f"registry will not match).\n{SOURCE_LINE}")
-    return _fmt(rows, meta, 1, 5, detail=True)
+    return _fmt(rows, meta, 1, MAX_PER_PAGE, detail=True, paginated=False)
 
 
 @mcp.tool(annotations=_READONLY)
@@ -265,6 +314,9 @@ def raw_query(operation: str = OP_LIST, conditions_json: str = "{}", limit: int 
     bad = [k for k in cond if not re.fullmatch(r"cond\[[A-Z0-9_]+::[A-Z]+\]", str(k))]
     if bad:
         return f"Only keys of the form cond[FIELD::OP] are accepted; got {bad[:3]}."
+    bad_vals = [k for k, v in cond.items() if isinstance(v, bool) or not isinstance(v, (str, int, float))]
+    if bad_vals:
+        return f"Condition values must be strings or numbers; got another type for {bad_vals[:3]}."
     rows, meta = _call(operation, {**{k: str(v) for k, v in cond.items()}, "page": page, "perPage": limit})
     if not rows:
         return _empty(meta, page, limit)
@@ -281,11 +333,11 @@ def source_status() -> str:
         return "\n".join(lines)
     try:
         _rows, meta = _call(OP_LIST, {"page": 1, "perPage": 1})
-        lines.append(f"  registry: reachable, {meta.get('totalCount')} registrations")
+        lines.append(f"  registry: reachable, {_redact(str(meta.get('totalCount')))} registrations")
     except NoVerdict as e:
-        lines.append(f"  registry: ERROR {e}")
+        lines.append(f"  registry: ERROR {e}")  # already redacted where it was built
     lines.append("  " + SOURCE_LINE)
-    return _redact("\n".join(lines))
+    return "\n".join(lines)
 
 
 def main() -> None:
